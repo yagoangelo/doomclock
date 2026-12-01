@@ -53,7 +53,7 @@ static void draw_glyph(uint8_t *mask, int w, int h, long ox, long oy, int s,
     }
 }
 
-void font_render_time(uint8_t *mask, int w, int h, int hour, int minute, int colon_on)
+static void render_pair(uint8_t *mask, int w, int h, int hour, int minute, int colon_on)
 {
     if (!mask || w <= 0 || h <= 0)
         return;
@@ -61,7 +61,7 @@ void font_render_time(uint8_t *mask, int w, int h, int hour, int minute, int col
     memset(mask, 0, (size_t)w * (size_t)h);
 
     if (hour < 0) hour = 0;
-    if (hour > 23) hour = 23;
+    if (hour > 99) hour = 99;
     if (minute < 0) minute = 0;
     if (minute > 59) minute = 59;
 
@@ -94,4 +94,17 @@ void font_render_time(uint8_t *mask, int w, int h, int hour, int minute, int col
                colon_on ? colon : colon_off, 1);
     draw_glyph(mask, w, h, x0 + (long)col_x[3] * s, y0, s, digits[vals[2]], GLYPH_W);
     draw_glyph(mask, w, h, x0 + (long)col_x[4] * s, y0, s, digits[vals[3]], GLYPH_W);
+}
+
+void font_render_time(uint8_t *mask, int w, int h, int hour, int minute, int colon_on)
+{
+    if (hour > 23) hour = 23;
+    render_pair(mask, w, h, hour, minute, colon_on);
+}
+
+void font_render_duration(uint8_t *mask, int w, int h, int seconds)
+{
+    if (seconds < 0) seconds = 0;
+    if (seconds > 5999) seconds = 5999;
+    render_pair(mask, w, h, seconds / 60, seconds % 60, 1);
 }

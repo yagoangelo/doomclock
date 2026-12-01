@@ -9,6 +9,8 @@
 #include "term.h"
 #include "fire.h"
 #include "font.h"
+#include "timer.h"
+#include "theme.h"
 
 #define FPS 30
 #define FLOOR_INTENSITY 14
@@ -48,7 +50,7 @@ static void put_uint(Buf *b, unsigned v)
 }
 
 /* Appends "\x1b[<38|48>;2;R;G;Bm". Caller must have reserved >= 24 bytes. */
-static void put_color(Buf *b, int fg, int idx)
+static void put_color(Buf *b, int fg, int idx, uint8_t palette[THEME_COLORS][3])
 {
     b->p[b->len++] = '\x1b';
     b->p[b->len++] = '[';
@@ -58,7 +60,7 @@ static void put_color(Buf *b, int fg, int idx)
     b->p[b->len++] = '2';
     for (int c = 0; c < 3; c++) {
         b->p[b->len++] = ';';
-        put_uint(b, FIRE_PALETTE[idx][c]);
+        put_uint(b, palette[idx][c]);
     }
     b->p[b->len++] = 'm';
 }
@@ -73,12 +75,22 @@ static int clampi(int v)
 /* Cache value that never matches a real (top | bot << 8) cell. */
 #define CELL_INVALID 0xFFFFu
 
+static int pixel_color(const Fire *f, const uint8_t *mask, int x, int y, int visible)
+{
+    size_t i = (size_t)y * (size_t)f->w + (size_t)x;
+    if (mask[i] == 1)
+        return visible ? THEME_GLYPH : 0;
+    return clampi(f->px[i]);
+}
+
 /*
  * Differential render: emits only cells whose (top, bot) palette indices differ
  * from cache (what is believed to be on screen), and updates cache as it goes.
  * cache holds cols*rows entries. Returns 0 on success, -1 on OOM.
  */
-static int render_frame(Buf *b, const Fire *f, uint16_t *cache, int cols, int rows)
+static int render_frame(Buf *b, const Fire *f, const uint8_t *mask, int visible,
+                        uint8_t palette[THEME_COLORS][3], uint16_t *cache,
+                        int cols, int rows)
 {
     static const char HALF[] = "\xE2\x96\x80"; /* U+2580 */
 
@@ -90,8 +102,8 @@ static int render_frame(Buf *b, const Fire *f, uint16_t *cache, int cols, int ro
         int ty = 2 * r, by = 2 * r + 1;
         uint16_t *crow = cache + (size_t)r * (size_t)cols;
         for (int x = 0; x < cols; x++) {
-            int top = (ty < f->h && x < f->w) ? clampi(f->px[(size_t)ty * f->w + x]) : 0;
-            int bot = (by < f->h && x < f->w) ? clampi(f->px[(size_t)by * f->w + x]) : 0;
+            int top = (ty < f->h && x < f->w) ? pixel_color(f, mask, x, ty, visible) : 0;
+            int bot = (by < f->h && x < f->w) ? pixel_color(f, mask, x, by, visible) : 0;
             uint16_t cell = (uint16_t)(top | (bot << 8));
             if (crow[x] == cell)
                 continue;
@@ -111,17 +123,17 @@ static int render_frame(Buf *b, const Fire *f, uint16_t *cache, int cols, int ro
 
             if (top == 0 && bot == 0) {
                 if (cur_bg != 0) {
-                    put_color(b, 0, 0);
+                    put_color(b, 0, 0, palette);
                     cur_bg = 0;
                 }
                 b->p[b->len++] = ' ';
             } else {
                 if (top != cur_fg) {
-                    put_color(b, 1, top);
+                    put_color(b, 1, top, palette);
                     cur_fg = top;
                 }
                 if (bot != cur_bg) {
-                    put_color(b, 0, bot);
+                    put_color(b, 0, bot, palette);
                     cur_bg = bot;
                 }
                 memcpy(b->p + b->len, HALF, 3);
@@ -158,8 +170,16 @@ static int ts_before(const struct timespec *a, const struct timespec *b)
            (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    TimerConfig config;
+    int options = timer_parse_args(argc, argv, &config);
+    if (options != 0) {
+        if (options < 0)
+            fputs("doomfire: invalid options or duration.\n", stderr);
+        timer_usage(options > 0 ? stdout : stderr);
+        return options > 0 ? 0 : 1;
+    }
     if (term_init() != 0) {
         fprintf(stderr, "doomfire: failed to initialise terminal (is stdout a TTY?)\n");
         return 1;
@@ -192,11 +212,16 @@ int main(void)
 
     int floor_on = 0;
     int last_hour = -1, last_min = -1, last_colon = -1;
+    int last_seconds = -1;
+    TimerPhase last_phase = TIMER_CLOCK;
+    uint8_t palette[THEME_COLORS][3];
+    uint8_t previous_palette[THEME_COLORS][3] = {{0}};
     int mask_dirty = 1;
     int status = 0;
 
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
+    const struct timespec started = next;
     const long frame_ns = 1000000000L / FPS;
 
     for (;;) {
@@ -238,19 +263,36 @@ int main(void)
             term_write("\x1b[2J", 4);
         }
 
-        time_t now = time(NULL);
-        struct tm tmv;
-        if (localtime_r(&now, &tmv) == NULL)
-            memset(&tmv, 0, sizeof tmv);
-        int colon_on = (tmv.tm_sec % 2 == 0);
+        struct timespec tick;
+        clock_gettime(CLOCK_MONOTONIC, &tick);
+        int64_t elapsed_ms = (int64_t)(tick.tv_sec - started.tv_sec) * 1000 +
+                             (tick.tv_nsec - started.tv_nsec) / 1000000;
+        TimerView view = timer_view(&config, elapsed_ms);
+        if (view.phase == TIMER_CLOCK) {
+            time_t now = time(NULL);
+            struct tm tmv;
+            if (localtime_r(&now, &tmv) == NULL)
+                memset(&tmv, 0, sizeof tmv);
+            int colon_on = (tmv.tm_sec % 2 == 0);
+            if (mask_dirty || tmv.tm_hour != last_hour || tmv.tm_min != last_min ||
+                colon_on != last_colon) {
+                font_render_time(mask, fire.w, fire.h, tmv.tm_hour, tmv.tm_min, colon_on);
+                last_hour = tmv.tm_hour;
+                last_min = tmv.tm_min;
+                last_colon = colon_on;
+            }
+        } else if (mask_dirty || view.seconds != last_seconds || view.phase != last_phase) {
+            font_render_duration(mask, fire.w, fire.h, view.seconds);
+            last_seconds = view.seconds;
+        }
+        mask_dirty = 0;
+        last_phase = view.phase;
 
-        if (mask_dirty || tmv.tm_hour != last_hour || tmv.tm_min != last_min ||
-            colon_on != last_colon) {
-            font_render_time(mask, fire.w, fire.h, tmv.tm_hour, tmv.tm_min, colon_on);
-            last_hour = tmv.tm_hour;
-            last_min = tmv.tm_min;
-            last_colon = colon_on;
-            mask_dirty = 0;
+        theme_palette(&view, palette);
+        if (memcmp(palette, previous_palette, sizeof palette) != 0) {
+            /* Cached intensity indices also need repainting when their RGB changes. */
+            memset(cache, 0xFF, (size_t)cols * (size_t)rows * sizeof *cache);
+            memcpy(previous_palette, palette, sizeof palette);
         }
 
         if (floor_on)
@@ -258,7 +300,7 @@ int main(void)
         fire_step(&fire);
         fire_apply_sources(&fire, mask);
 
-        if (render_frame(&out, &fire, cache, cols, rows) != 0) {
+        if (render_frame(&out, &fire, mask, view.visible, palette, cache, cols, rows) != 0) {
             status = 1;
             break;
         }

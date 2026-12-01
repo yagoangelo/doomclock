@@ -29,4 +29,7 @@
  */
 void font_render_time(uint8_t *mask, int w, int h, int hour, int minute, int colon_on);
 
+/* MM:SS duration, clamped to 00:00..99:59, with a steady colon. */
+void font_render_duration(uint8_t *mask, int w, int h, int seconds);
+
 #endif
