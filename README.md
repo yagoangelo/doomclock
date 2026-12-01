@@ -67,8 +67,6 @@ Press `F` for a low bed of fire along the bottom of the screen.
 | `src/term.c` | Terminal setup, keyboard input, and resize handling |
 | `Makefile` | Build, run, and clean targets |
 
-The root-level `main.c` is an early standalone fire experiment. The Makefile builds the clock from `src/`.
-
 ```sh
 make clean    # Remove the executable and object files
 make         # Rebuild
