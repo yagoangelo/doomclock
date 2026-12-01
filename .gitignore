@@ -1,0 +1,9 @@
+# Local build products
+/doomfire
+*.o
+
+# Editor / OS files
+.vscode/
+.idea/
+*~
+.DS_Store

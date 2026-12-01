@@ -1,0 +1,288 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "term.h"
+#include "fire.h"
+#include "font.h"
+
+#define FPS 30
+#define FLOOR_INTENSITY 14
+
+/* ---- growable output buffer ---- */
+
+typedef struct {
+    char  *p;
+    size_t len, cap;
+} Buf;
+
+static int buf_reserve(Buf *b, size_t extra)
+{
+    if (b->len + extra <= b->cap)
+        return 0;
+    size_t ncap = b->cap ? b->cap : 4096;
+    while (ncap < b->len + extra)
+        ncap *= 2;
+    char *np = realloc(b->p, ncap);
+    if (!np)
+        return -1;
+    b->p = np;
+    b->cap = ncap;
+    return 0;
+}
+
+static void put_uint(Buf *b, unsigned v)
+{
+    char tmp[12];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n)
+        b->p[b->len++] = tmp[--n];
+}
+
+/* Appends "\x1b[<38|48>;2;R;G;Bm". Caller must have reserved >= 24 bytes. */
+static void put_color(Buf *b, int fg, int idx)
+{
+    b->p[b->len++] = '\x1b';
+    b->p[b->len++] = '[';
+    b->p[b->len++] = fg ? '3' : '4';
+    b->p[b->len++] = '8';
+    b->p[b->len++] = ';';
+    b->p[b->len++] = '2';
+    for (int c = 0; c < 3; c++) {
+        b->p[b->len++] = ';';
+        put_uint(b, FIRE_PALETTE[idx][c]);
+    }
+    b->p[b->len++] = 'm';
+}
+
+static int clampi(int v)
+{
+    if (v < 0) return 0;
+    if (v > FIRE_MAX_INTENSITY) return FIRE_MAX_INTENSITY;
+    return v;
+}
+
+/* Cache value that never matches a real (top | bot << 8) cell. */
+#define CELL_INVALID 0xFFFFu
+
+/*
+ * Differential render: emits only cells whose (top, bot) palette indices differ
+ * from cache (what is believed to be on screen), and updates cache as it goes.
+ * cache holds cols*rows entries. Returns 0 on success, -1 on OOM.
+ */
+static int render_frame(Buf *b, const Fire *f, uint16_t *cache, int cols, int rows)
+{
+    static const char HALF[] = "\xE2\x96\x80"; /* U+2580 */
+
+    b->len = 0;
+    int cur_r = -1, cur_c = -1;     /* cursor (0-based), -1 = unknown */
+    int cur_fg = -1, cur_bg = -1;   /* terminal colour state, -1 = unknown */
+
+    for (int r = 0; r < rows; r++) {
+        int ty = 2 * r, by = 2 * r + 1;
+        uint16_t *crow = cache + (size_t)r * (size_t)cols;
+        for (int x = 0; x < cols; x++) {
+            int top = (ty < f->h && x < f->w) ? clampi(f->px[(size_t)ty * f->w + x]) : 0;
+            int bot = (by < f->h && x < f->w) ? clampi(f->px[(size_t)by * f->w + x]) : 0;
+            uint16_t cell = (uint16_t)(top | (bot << 8));
+            if (crow[x] == cell)
+                continue;
+
+            /* cursor move (<=24) + glyph (3) + two colours (2*24) */
+            if (buf_reserve(b, 80) < 0)
+                return -1;
+
+            if (cur_r != r || cur_c != x) {
+                b->p[b->len++] = '\x1b';
+                b->p[b->len++] = '[';
+                put_uint(b, (unsigned)(r + 1));
+                b->p[b->len++] = ';';
+                put_uint(b, (unsigned)(x + 1));
+                b->p[b->len++] = 'H';
+            }
+
+            if (top == 0 && bot == 0) {
+                if (cur_bg != 0) {
+                    put_color(b, 0, 0);
+                    cur_bg = 0;
+                }
+                b->p[b->len++] = ' ';
+            } else {
+                if (top != cur_fg) {
+                    put_color(b, 1, top);
+                    cur_fg = top;
+                }
+                if (bot != cur_bg) {
+                    put_color(b, 0, bot);
+                    cur_bg = bot;
+                }
+                memcpy(b->p + b->len, HALF, 3);
+                b->len += 3;
+            }
+            crow[x] = cell;
+
+            if (x + 1 < cols) {
+                cur_r = r;
+                cur_c = x + 1;
+            } else {
+                cur_r = -1; /* pending-wrap state: position unreliable */
+                cur_c = -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- time helpers ---- */
+
+static void add_ns(struct timespec *t, long ns)
+{
+    t->tv_nsec += ns;
+    while (t->tv_nsec >= 1000000000L) {
+        t->tv_nsec -= 1000000000L;
+        t->tv_sec++;
+    }
+}
+
+static int ts_before(const struct timespec *a, const struct timespec *b)
+{
+    return a->tv_sec < b->tv_sec ||
+           (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
+}
+
+int main(void)
+{
+    if (term_init() != 0) {
+        fprintf(stderr, "doomfire: failed to initialise terminal (is stdout a TTY?)\n");
+        return 1;
+    }
+
+    int cols = 80, rows = 24;
+    term_get_size(&cols, &rows);
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+
+    Fire fire = {0, 0, NULL};
+    if (fire_init(&fire, cols, rows * 2) != 0) {
+        term_restore();
+        fprintf(stderr, "doomfire: out of memory\n");
+        return 1;
+    }
+    uint8_t *mask = calloc((size_t)cols * (size_t)rows * 2, 1);
+    Buf out = {NULL, 0, 0};
+    uint16_t *cache = malloc((size_t)cols * (size_t)rows * sizeof *cache);
+    if (!mask || !cache) {
+        free(mask);
+        free(cache);
+        fire_free(&fire);
+        term_restore();
+        fprintf(stderr, "doomfire: out of memory\n");
+        return 1;
+    }
+
+    memset(cache, 0xFF, (size_t)cols * (size_t)rows * sizeof *cache);
+
+    int floor_on = 0;
+    int last_hour = -1, last_min = -1, last_colon = -1;
+    int mask_dirty = 1;
+    int status = 0;
+
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    const long frame_ns = 1000000000L / FPS;
+
+    for (;;) {
+        if (term_should_quit())
+            break;
+
+        int key = term_last_key();
+        if (key == 'f' || key == 'F') {
+            floor_on = !floor_on;
+            if (!floor_on)
+                fire_set_floor(&fire, 0);
+        }
+
+        if (term_resized()) {
+            int nc = cols, nr = rows;
+            term_get_size(&nc, &nr);
+            if (nc < 1) nc = 1;
+            if (nr < 1) nr = 1;
+            cols = nc;
+            rows = nr;
+            if (fire_resize(&fire, cols, rows * 2) != 0) {
+                status = 1;
+                break;
+            }
+            uint8_t *nm = realloc(mask, (size_t)cols * (size_t)rows * 2);
+            if (!nm) {
+                status = 1;
+                break;
+            }
+            mask = nm;
+            uint16_t *nc2 = realloc(cache, (size_t)cols * (size_t)rows * sizeof *cache);
+            if (!nc2) {
+                status = 1;
+                break;
+            }
+            cache = nc2;
+            memset(cache, 0xFF, (size_t)cols * (size_t)rows * sizeof *cache);
+            mask_dirty = 1;
+            term_write("\x1b[2J", 4);
+        }
+
+        time_t now = time(NULL);
+        struct tm tmv;
+        if (localtime_r(&now, &tmv) == NULL)
+            memset(&tmv, 0, sizeof tmv);
+        int colon_on = (tmv.tm_sec % 2 == 0);
+
+        if (mask_dirty || tmv.tm_hour != last_hour || tmv.tm_min != last_min ||
+            colon_on != last_colon) {
+            font_render_time(mask, fire.w, fire.h, tmv.tm_hour, tmv.tm_min, colon_on);
+            last_hour = tmv.tm_hour;
+            last_min = tmv.tm_min;
+            last_colon = colon_on;
+            mask_dirty = 0;
+        }
+
+        if (floor_on)
+            fire_set_floor(&fire, FLOOR_INTENSITY);
+        fire_step(&fire);
+        fire_apply_sources(&fire, mask);
+
+        if (render_frame(&out, &fire, cache, cols, rows) != 0) {
+            status = 1;
+            break;
+        }
+        if (out.len > 0)
+            term_write(out.p, out.len);
+
+        /* frame pacing */
+        add_ns(&next, frame_ns);
+        struct timespec cur;
+        clock_gettime(CLOCK_MONOTONIC, &cur);
+        if (ts_before(&cur, &next)) {
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        } else {
+            next = cur; /* fell behind; resync */
+        }
+    }
+
+    free(out.p);
+    free(cache);
+    free(mask);
+    fire_free(&fire);
+    if (status != 0) {
+        term_restore();
+        fprintf(stderr, "doomfire: out of memory\n");
+    }
+    return status;
+}
