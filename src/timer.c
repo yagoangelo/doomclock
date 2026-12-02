@@ -57,7 +57,7 @@ void timer_usage(FILE *stream)
           "Last minute: yellow digits and a gradually redder background.\n"
           "Last 10 seconds: red digits. At zero: blink for 5 seconds.\n"
           "Cooldown stays blue. Without repeat, hold 00:00 after completion.\n"
-          "Keys: F toggles floor fire; Q, Esc or Ctrl+C quits.\n", stream);
+          "Keys: P pauses/resumes timers with a white aura; F toggles floor fire; Q, Esc or Ctrl+C quits.\n", stream);
 }
 
 TimerView timer_view(const TimerConfig *config, int64_t elapsed_ms)

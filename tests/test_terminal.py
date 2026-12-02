@@ -141,6 +141,54 @@ class LiveTerminal(unittest.TestCase):
         self.assertTrue(restored)
         self.assertEqual(term.process.returncode, 0)
 
+    def test_pause_keeps_time_and_replaces_fire_with_white_aura(self):
+        term = Terminal('--countdown', '00:03', '--cooldown', '00:02')
+        try:
+            term.collect(0.2)
+            os.write(term.master, b'p')
+            term.collect(1.1)
+            self.assertEqual(term.pixel(17, 26), (255, 255, 255))
+            self.assertEqual(term.pixel(0, 0), (0, 0, 0))
+            paused_digits = {(x, y) for y in range(48) for x in range(80)
+                             if term.pixel(x, y) == (255, 255, 255)}
+            halo = [term.pixel(x, y) for y in range(48) for x in range(80)]
+            self.assertTrue(any(0 < r < 255 and r == g == b for r, g, b in halo))
+            self.assertTrue(all(r == g == b for r, g, b in halo))
+            term.collect(2.3)
+            self.assertEqual(paused_digits, {(x, y) for y in range(48) for x in range(80)
+                                            if term.pixel(x, y) == (255, 255, 255)})
+            os.write(term.master, b'p')
+            term.collect(1.1)
+            self.assertEqual(term.pixel(17, 26), (255, 48, 48))
+        finally:
+            restored = term.close()
+        self.assertTrue(restored)
+        self.assertEqual(term.process.returncode, 0)
+
+    def test_pause_cooldown_survives_resize_and_resumes_blue(self):
+        term = Terminal('--countdown', '00:01', '--cooldown', '00:02', '--repeat-after-cooldown')
+        try:
+            term.at(6.2)
+            os.write(term.master, b'p')
+            term.collect(1.1)
+            self.assertEqual(term.pixel(17, 26), (255, 255, 255))
+            term.resize(1, 1)
+            term.collect(0.1)
+            term.resize(80, 24)
+            term.collect(1.0)
+            self.assertEqual(term.pixel(17, 26), (255, 255, 255))
+            self.assertTrue(all(r == g == b for y in range(48) for x in range(80)
+                                for r, g, b in [term.pixel(x, y)]))
+            os.write(term.master, b'p')
+            term.collect(1.1)
+            self.assertEqual(term.pixel(17, 26), (255, 255, 255))
+            self.assertTrue(any(b > r for y in range(48) for x in range(80)
+                                for r, g, b in [term.pixel(x, y)]))
+        finally:
+            restored = term.close()
+        self.assertTrue(restored)
+        self.assertEqual(term.process.returncode, 0)
+
     def test_default_clock(self):
         term = Terminal()
         try:

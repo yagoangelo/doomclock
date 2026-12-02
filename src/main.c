@@ -11,6 +11,8 @@
 #include "font.h"
 #include "timer.h"
 #include "theme.h"
+#include "pause.h"
+#include "aura.h"
 
 #define FPS 30
 #define FLOOR_INTENSITY 14
@@ -50,7 +52,7 @@ static void put_uint(Buf *b, unsigned v)
 }
 
 /* Appends "\x1b[<38|48>;2;R;G;Bm". Caller must have reserved >= 24 bytes. */
-static void put_color(Buf *b, int fg, int idx, uint8_t palette[THEME_COLORS][3])
+static void put_color(Buf *b, int fg, uint32_t rgb)
 {
     b->p[b->len++] = '\x1b';
     b->p[b->len++] = '[';
@@ -60,7 +62,7 @@ static void put_color(Buf *b, int fg, int idx, uint8_t palette[THEME_COLORS][3])
     b->p[b->len++] = '2';
     for (int c = 0; c < 3; c++) {
         b->p[b->len++] = ';';
-        put_uint(b, palette[idx][c]);
+        put_uint(b, (rgb >> (16 - 8 * c)) & 255u);
     }
     b->p[b->len++] = 'm';
 }
@@ -72,25 +74,26 @@ static int clampi(int v)
     return v;
 }
 
-/* Cache value that never matches a real (top | bot << 8) cell. */
-#define CELL_INVALID 0xFFFFu
-
-static int pixel_color(const Fire *f, const uint8_t *mask, int x, int y, int visible)
+static uint32_t pixel_color(const Fire *f, const uint8_t *mask, const uint8_t *aura,
+                            int x, int y, int visible, uint8_t palette[THEME_COLORS][3],
+                            int blend, int pulse)
 {
     size_t i = (size_t)y * (size_t)f->w + (size_t)x;
-    if (mask[i] == 1)
-        return visible ? THEME_GLYPH : 0;
-    return clampi(f->px[i]);
+    int glyph = mask[i] == 1;
+    int index = glyph ? (visible ? THEME_GLYPH : 0) : clampi(f->px[i]);
+    uint32_t rgb = ((uint32_t)palette[index][0] << 16) |
+                   ((uint32_t)palette[index][1] << 8) | palette[index][2];
+    return aura_color(rgb, aura[i], glyph, blend, pulse);
 }
 
 /*
- * Differential render: emits only cells whose (top, bot) palette indices differ
+ * Differential render: emits only cells whose (top, bot) RGB colors differ
  * from cache (what is believed to be on screen), and updates cache as it goes.
  * cache holds cols*rows entries. Returns 0 on success, -1 on OOM.
  */
-static int render_frame(Buf *b, const Fire *f, const uint8_t *mask, int visible,
-                        uint8_t palette[THEME_COLORS][3], uint16_t *cache,
-                        int cols, int rows)
+static int render_frame(Buf *b, const Fire *f, const uint8_t *mask, const uint8_t *aura,
+                        int visible, uint8_t palette[THEME_COLORS][3], uint64_t *cache,
+                        int cols, int rows, int blend, int pulse)
 {
     static const char HALF[] = "\xE2\x96\x80"; /* U+2580 */
 
@@ -100,11 +103,11 @@ static int render_frame(Buf *b, const Fire *f, const uint8_t *mask, int visible,
 
     for (int r = 0; r < rows; r++) {
         int ty = 2 * r, by = 2 * r + 1;
-        uint16_t *crow = cache + (size_t)r * (size_t)cols;
+        uint64_t *crow = cache + (size_t)r * (size_t)cols;
         for (int x = 0; x < cols; x++) {
-            int top = (ty < f->h && x < f->w) ? pixel_color(f, mask, x, ty, visible) : 0;
-            int bot = (by < f->h && x < f->w) ? pixel_color(f, mask, x, by, visible) : 0;
-            uint16_t cell = (uint16_t)(top | (bot << 8));
+            uint32_t top = (ty < f->h && x < f->w) ? pixel_color(f, mask, aura, x, ty, visible, palette, blend, pulse) : 0;
+            uint32_t bot = (by < f->h && x < f->w) ? pixel_color(f, mask, aura, x, by, visible, palette, blend, pulse) : 0;
+            uint64_t cell = (uint64_t)top | ((uint64_t)bot << 24);
             if (crow[x] == cell)
                 continue;
 
@@ -123,17 +126,17 @@ static int render_frame(Buf *b, const Fire *f, const uint8_t *mask, int visible,
 
             if (top == 0 && bot == 0) {
                 if (cur_bg != 0) {
-                    put_color(b, 0, 0, palette);
+                    put_color(b, 0, 0);
                     cur_bg = 0;
                 }
                 b->p[b->len++] = ' ';
             } else {
-                if (top != cur_fg) {
-                    put_color(b, 1, top, palette);
+                if ((int)top != cur_fg) {
+                    put_color(b, 1, top);
                     cur_fg = top;
                 }
-                if (bot != cur_bg) {
-                    put_color(b, 0, bot, palette);
+                if ((int)bot != cur_bg) {
+                    put_color(b, 0, bot);
                     cur_bg = bot;
                 }
                 memcpy(b->p + b->len, HALF, 3);
@@ -197,10 +200,12 @@ int main(int argc, char **argv)
         return 1;
     }
     uint8_t *mask = calloc((size_t)cols * (size_t)rows * 2, 1);
+    uint8_t *aura = calloc((size_t)cols * (size_t)rows * 2, 1);
     Buf out = {NULL, 0, 0};
-    uint16_t *cache = malloc((size_t)cols * (size_t)rows * sizeof *cache);
-    if (!mask || !cache) {
+    uint64_t *cache = malloc((size_t)cols * (size_t)rows * sizeof *cache);
+    if (!mask || !aura || !cache) {
         free(mask);
+        free(aura);
         free(cache);
         fire_free(&fire);
         term_restore();
@@ -215,7 +220,7 @@ int main(int argc, char **argv)
     int last_seconds = -1;
     TimerPhase last_phase = TIMER_CLOCK;
     uint8_t palette[THEME_COLORS][3];
-    uint8_t previous_palette[THEME_COLORS][3] = {{0}};
+    Playback playback = {0};
     int mask_dirty = 1;
     int status = 0;
 
@@ -228,7 +233,16 @@ int main(int argc, char **argv)
         if (term_should_quit())
             break;
 
+        struct timespec tick;
+        clock_gettime(CLOCK_MONOTONIC, &tick);
+        int64_t wall_ms = ((int64_t)(tick.tv_sec - started.tv_sec) * 1000000000 +
+                           tick.tv_nsec - started.tv_nsec) / 1000000;
+        playback_advance(&playback, wall_ms);
+        TimerView view = timer_view(&config, playback.elapsed_ms);
         int key = term_last_key();
+        if ((key == 'p' || key == 'P') && view.phase != TIMER_CLOCK && view.phase != TIMER_DONE)
+            playback_toggle(&playback);
+        int blend = playback_blend(&playback);
         if (key == 'f' || key == 'F') {
             floor_on = !floor_on;
             if (!floor_on)
@@ -252,7 +266,13 @@ int main(int argc, char **argv)
                 break;
             }
             mask = nm;
-            uint16_t *nc2 = realloc(cache, (size_t)cols * (size_t)rows * sizeof *cache);
+            uint8_t *na = realloc(aura, (size_t)cols * (size_t)rows * 2);
+            if (!na) {
+                status = 1;
+                break;
+            }
+            aura = na;
+            uint64_t *nc2 = realloc(cache, (size_t)cols * (size_t)rows * sizeof *cache);
             if (!nc2) {
                 status = 1;
                 break;
@@ -263,11 +283,7 @@ int main(int argc, char **argv)
             term_write("\x1b[2J", 4);
         }
 
-        struct timespec tick;
-        clock_gettime(CLOCK_MONOTONIC, &tick);
-        int64_t elapsed_ms = (int64_t)(tick.tv_sec - started.tv_sec) * 1000 +
-                             (tick.tv_nsec - started.tv_nsec) / 1000000;
-        TimerView view = timer_view(&config, elapsed_ms);
+        int aura_dirty = mask_dirty;
         if (view.phase == TIMER_CLOCK) {
             time_t now = time(NULL);
             struct tm tmv;
@@ -276,31 +292,34 @@ int main(int argc, char **argv)
             int colon_on = (tmv.tm_sec % 2 == 0);
             if (mask_dirty || tmv.tm_hour != last_hour || tmv.tm_min != last_min ||
                 colon_on != last_colon) {
+                aura_dirty = 1;
                 font_render_time(mask, fire.w, fire.h, tmv.tm_hour, tmv.tm_min, colon_on);
                 last_hour = tmv.tm_hour;
                 last_min = tmv.tm_min;
                 last_colon = colon_on;
             }
         } else if (mask_dirty || view.seconds != last_seconds || view.phase != last_phase) {
+            aura_dirty = 1;
             font_render_duration(mask, fire.w, fire.h, view.seconds);
             last_seconds = view.seconds;
         }
         mask_dirty = 0;
         last_phase = view.phase;
 
+        if (aura_dirty)
+            aura_build(aura, mask, fire.w, fire.h);
         theme_palette(&view, palette);
-        if (memcmp(palette, previous_palette, sizeof palette) != 0) {
-            /* Cached intensity indices also need repainting when their RGB changes. */
-            memset(cache, 0xFF, (size_t)cols * (size_t)rows * sizeof *cache);
-            memcpy(previous_palette, palette, sizeof palette);
+
+        /* Crossfade the living flames, then stop simulating once the aura settles. */
+        if (!playback.paused || blend < 1000) {
+            if (floor_on)
+                fire_set_floor(&fire, FLOOR_INTENSITY);
+            fire_step(&fire);
+            fire_apply_sources(&fire, mask);
         }
 
-        if (floor_on)
-            fire_set_floor(&fire, FLOOR_INTENSITY);
-        fire_step(&fire);
-        fire_apply_sources(&fire, mask);
-
-        if (render_frame(&out, &fire, mask, view.visible, palette, cache, cols, rows) != 0) {
+        if (render_frame(&out, &fire, mask, aura, view.visible, palette, cache, cols, rows,
+                         blend, aura_pulse(wall_ms)) != 0) {
             status = 1;
             break;
         }
@@ -321,6 +340,7 @@ int main(int argc, char **argv)
     free(out.p);
     free(cache);
     free(mask);
+    free(aura);
     fire_free(&fire);
     if (status != 0) {
         term_restore();

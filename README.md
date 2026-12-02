@@ -69,11 +69,20 @@ The five-second alert happens before the cooldown starts, so it does not shorten
 
 | Key | Action |
 | --- | --- |
+| `P` | Pause/resume countdown, zero alert, or cooldown |
 | `F` | Toggle the floor fire |
 | `Q` or `Esc` | Quit |
 | `Ctrl+C` | Quit |
 
 Resize the terminal and the digits scale with it. In clock mode, the time uses your system's local timezone in 24-hour `HH:MM` format; the colon blinks every second.
+
+### Pause to heal
+
+Press **P** during a countdown or cooldown to freeze the timer exactly where it is. Over roughly one second, the flames soften into a **pulsing white aura** around the digits. The warning background also fades to black.
+
+Press **P** again to continue: the aura fades out and the original warm or blue flames return smoothly. The remaining time is preserved, including fractions of a second. Pausing the five-second zero alert freezes that interval too. `P` has no effect on the ordinary wall clock or a completed timer.
+
+![Real terminal capture: fire transitions into a white healing aura, then returns on resume](docs/images/pause-demo.gif)
 
 ### A little extra heat
 
@@ -101,6 +110,8 @@ Press `F` for a low bed of fire along the bottom of the screen.
 | `src/font.c` | Scalable bitmap digits |
 | `src/timer.c` | Duration parsing, countdown phases, alerts, and repeat timing |
 | `src/theme.c` | Warm/blue fire palettes, digit colors, and warning background |
+| `src/pause.c` | Precise pause timing and reversible transitions |
+| `src/aura.c` | Soft white halo and breathing animation |
 | `src/term.c` | Terminal setup, keyboard input, and resize handling |
 | `Makefile` | Build, run, and clean targets |
 
